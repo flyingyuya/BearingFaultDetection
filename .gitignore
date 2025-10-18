@@ -1,0 +1,9 @@
+.continue/
+Datasets/
+rational_kat_cu/kat_rational.egg-info/
+rational_kat_cu/kat_rational_cu.*
+wandb/
+output/*
+!output/*/args.yaml
+__pycache__/
+*/__pycache__/

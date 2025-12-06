@@ -49,7 +49,7 @@ class CWRU:
         self.length = length  # sequence length
         self._load_and_slice_data(rdir, lines)
         # shuffle training and test arrays
-        # self._shuffle()
+        self._shuffle()
         self.labels = tuple(line[2] for line in lines)
         self.nclasses = len(self.labels)  # number of classes
 

@@ -128,8 +128,10 @@ group.add_argument('--is-full', action='store_true', default=False,
                    help='Whether to use the full dataset for training.')
 group.add_argument('--overlap', default=0.1, type=float,
                    help='The overlap ratio of each longer STFT spectrogram when segmented.')
-group.add_argument('--val-ratio', default=0.2, type=float,
+group.add_argument('--val-ratio', default=0.5, type=float,
                    help='Cut the proportion of validation sets from all data.')
+group.add_argument('--n-selected-imfs', default=15, type=int,
+                   help='The number of selected IMFs.')
 
 
 # Model parameters
@@ -703,6 +705,7 @@ def main():
         args.data_dir,
         img_size=args.img_size,
         overlap=args.overlap,
+        n_selected_imfs=args.n_selected_imfs,
         is_full=args.is_full,
         is_training=True,
         val_ratio=args.val_ratio,
@@ -714,6 +717,7 @@ def main():
             args.data_dir,
             img_size=args.img_size,
             overlap=args.overlap,
+            n_selected_imfs=args.n_selected_imfs,
             is_full=args.is_full,
             is_training=False,
             val_ratio=args.val_ratio,

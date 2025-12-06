@@ -9,8 +9,8 @@ function [modes, its]=iceemdan(x,Nstd,NR,MaxIter,SNRFlag)
 %
 %   Syntax
 %
-%modes=ceemdan(x,Nstd,NR,MaxIter,SNRFlag)
-%[modes its]=ceemdan(x,Nstd,NR,MaxIter,SNRFlag)
+%modes=iceemdan(x,Nstd,NR,MaxIter,SNRFlag)
+%[modes its]=iceemdan(x,Nstd,NR,MaxIter,SNRFlag)
 %
 %   Description
 %

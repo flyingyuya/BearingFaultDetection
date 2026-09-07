@@ -64,7 +64,12 @@ class CWRU:
                 exit(1) # Other errors
 
     def _download(self, fpath, link):
+        link = link.replace(
+            'http://csegroups.case.edu',
+            'https://engineering.case.edu'
+        )
         print ("Downloading to: '{}'".format(fpath))
+        print("URL: {}".format(link))
         urllib.request.urlretrieve(link, fpath)
 
     def _load_and_slice_data(self, rdir, infos):

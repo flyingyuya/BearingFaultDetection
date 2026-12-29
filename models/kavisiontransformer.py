@@ -5,8 +5,10 @@ second author = "Binyu Fei"
 """
 import logging
 import math
+import sys
 from collections import OrderedDict
 from functools import partial
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Set, Tuple, Type, Union, List
 try:
     from typing import Literal
@@ -23,7 +25,7 @@ from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD, IMAGENET_INCE
     OPENAI_CLIP_MEAN, OPENAI_CLIP_STD
 from timm.layers import PatchEmbed, DropPath, AttentionPoolLatent, RmsNorm, PatchDropout, SwiGLUPacked, \
     trunc_normal_, lecun_normal_, resample_patch_embed, resample_abs_pos_embed, use_fused_attn, \
-    get_act_layer, get_norm_layer, LayerType
+    get_act_layer, get_norm_layer, LayerType, Mlp
 from timm.models._builder import build_model_with_cfg
 from timm.models._features import feature_take_indices
 from timm.models._manipulate import named_apply, checkpoint_seq, adapt_input_conv
@@ -38,8 +40,9 @@ __all__ = ['KAT']  # model_registry will add each entrypoint fn to this
 
 _logger = logging.getLogger(__name__)
 
-import sys
-sys.path.insert(0, 'rational_kat_cu')
+RATIONAL_KAT_PATH = str(Path(__file__).resolve().parents[1] / "rational_kat_cu")
+if RATIONAL_KAT_PATH not in sys.path:
+    sys.path.insert(0, RATIONAL_KAT_PATH)
 from kat_rational import KAT_Group
 
 
@@ -145,6 +148,36 @@ class KAN(nn.Module):
         x = self.drop2(x)
         x = self.fc2(x)
         return x
+
+
+class StandardGELUMlp(Mlp):
+    """Standard GELU MLP control for the KAT Vision Transformer backbone."""
+
+    def __init__(
+        self,
+        in_features: int,
+        hidden_features: int | None = None,
+        out_features: int | None = None,
+        act_layer: Type[nn.Module] = nn.GELU,
+        norm_layer: Optional[LayerType] = None,
+        bias: bool | Tuple[bool, bool] = True,
+        drop: float | Tuple[float, float] = 0.0,
+        use_conv: bool = False,
+        act_init: str = 'gelu',
+    ) -> None:
+        if act_init != 'gelu':
+            raise ValueError("The standard MLP control only supports GELU.")
+        super().__init__(
+            in_features=in_features,
+            hidden_features=hidden_features,
+            out_features=out_features,
+            act_layer=nn.GELU,
+            norm_layer=norm_layer,
+            bias=bias,
+            drop=drop,
+            use_conv=use_conv,
+        )
+
 
 def get_ortho_like(dim, alpha, beta, sign=1, dist='uniform'):
     """
@@ -1202,7 +1235,19 @@ default_cfgs = {
             input_size=(3, 256, 256),
             num_classes=10,
             crop_pct=1.0
-        )
+        ),
+    'kat_tiny_swish_patch16_256x128': _cfg(
+            url='',
+            input_size=(3, 256, 128),
+            num_classes=10,
+            crop_pct=1.0
+        ),
+    'kat_tiny_mlp_gelu_patch16_256x128': _cfg(
+            url='',
+            input_size=(3, 256, 128),
+            num_classes=10,
+            crop_pct=1.0
+        ),
 }
 
 
@@ -1354,6 +1399,50 @@ def kat_tiny_swish_patch16_256(pretrained: bool = False, **kwargs) -> KATVisionT
                       weight_init="kan_mimetic")
     model = _create_kat_transformer('kat_tiny_swish_patch16_256', pretrained=pretrained, **dict(model_args, **kwargs))
     return model
+
+@register_model
+def kat_tiny_swish_patch16_256x128(pretrained: bool = False, **kwargs) -> KATVisionTransformer:
+    """KAT-Tiny for the 256-by-128 CWRU spectrogram representation."""
+    model_args = dict(
+        patch_size=16,
+        img_size=(256, 128),
+        embed_dim=192,
+        depth=4,
+        num_heads=4,
+        act_layer=KAT_Group,
+        mlp_layer=KAN,
+        act_init='swish',
+        weight_init='kan_mimetic',
+    )
+    return _create_kat_transformer(
+        'kat_tiny_swish_patch16_256x128',
+        pretrained=pretrained,
+        **dict(model_args, **kwargs),
+    )
+
+
+@register_model
+def kat_tiny_mlp_gelu_patch16_256x128(
+    pretrained: bool = False, **kwargs
+) -> KATVisionTransformer:
+    """KAT-Tiny transformer backbone with standard GELU MLP blocks."""
+    model_args = dict(
+        patch_size=16,
+        img_size=(256, 128),
+        embed_dim=192,
+        depth=4,
+        num_heads=4,
+        act_layer=nn.GELU,
+        mlp_layer=StandardGELUMlp,
+        act_init='gelu',
+        weight_init='kan_mimetic',
+    )
+    return _create_kat_transformer(
+        'kat_tiny_mlp_gelu_patch16_256x128',
+        pretrained=pretrained,
+        **dict(model_args, **kwargs),
+    )
+
 
 @register_model
 def kat_small_swish_patch16_256(pretrained: bool = False, **kwargs) -> KATVisionTransformer:

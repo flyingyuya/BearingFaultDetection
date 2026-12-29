@@ -1,0 +1,249 @@
+# 轴承故障检测：模型技术方案与基线对比计划
+
+本文整理当前仓库中可运行设计的代码事实、尚未验证的假设，以及后续模型与预处理对比方案。**完整基线比较尚未完成；B0–B2 已有固定时间块验证结果，B3 另有一次 test 评估，不据此声称跨记录泛化。**
+
+## 0. 当前实现进度
+
+- `Datasets/CWRU/` 下是原始 `.mat` 文件；raw-STFT 缓存已生成在 `Datasets/ProcessedCWRU_py/raw-stft/`。
+- 当前任务选中的 10 个 DE 信号字段均已确认存在。故障类原始长度约为 121k–123k，正常类约 244k；原 MATLAB 入口只取每类前 119,808 点。
+- 旧 [`dataset.py`](../archive/legacy/datasets/dataset.py) 和 [`utils.py`](../archive/legacy/datasets/utils.py) 不属于当前训练路径，已移入归档。当前 CWRU 读取、缓存和预处理代码集中在 [`data/cwru/`](../data/cwru/)。
+- [`data/cwru/pipeline.py`](../data/cwru/pipeline.py) 和 [`data/cwru/preprocess.py`](../data/cwru/preprocess.py) 按原始时间范围先拆分再切窗，支持 raw-STFT 和 Python ICEEMDAN-STFT 缓存；STFT 归一化参数只从训练特征拟合。默认 4,096 点窗口、2,048 点步长、70/15/15 时间块拆分、边界总隔离 4,096 点；当前每类生成 38/5/6 个 train/validation/test 窗口。该拆分仍是同一采集记录内的时间块留出，不等于独立轴承/独立采集测试。
+- [`data/cwru/iceemdan.py`](../data/cwru/iceemdan.py) 实现可固定随机种子的 Python ICEEMDAN/EMD；其三次样条及边界处理不保证与 MATLAB `emd.m` 数值等价。真实数据低预算（1 realization、20 次迭代、2 IMF）ICEEMDAN-STFT 缓存和双通道 KAT 推理已验证；这不是正式参数的性能或速度结论。
+- [`experiments/cwru/train.py`](../experiments/cwru/train.py) 已切换到缓存数据集并只用 train/validation；KAT-Tiny raw-STFT 已完成 50 epoch 训练，验证集 Top-1 为 100%，最佳 checkpoint 为 epoch 3。根目录 [`train.py`](../train.py) 保留兼容入口。
+- [`data/cwru/evaluate.py`](../data/cwru/evaluate.py) 对冻结 checkpoint 的 test split 做过一次评估：60/60 正确，Top-1、balanced accuracy、macro-F1 均为 100%，每类 6 个样本；根目录 [`evaluate_cwru.py`](../evaluate_cwru.py) 保留兼容入口。此 test split 仍来自同一采集记录的时间块，不能代表跨轴承/跨采集泛化，也不再用于调参。
+- 2026-12-29 使用未参与训练/调参的 CWRU `1772 RPM` 记录做过一次跨转速评估：KAT-Tiny accuracy 83.68%；B2 ResNet-18 三个 checkpoint accuracy 为 66.49%/70.00%/63.68%，均值 66.73% ± 3.16%（样本标准差）。评估使用 570 个重叠窗口（每类 57 个），但实际只有每类一条采集记录；这不是 570 个独立试验。
+- 1750/1730 RPM 已纳入一次冻结模型的留出评估。多工况训练后，ResNet-18 在 1750/1730 RPM 的三种子 Accuracy 均值分别为 96.20% ± 4.50% 和 94.09% ± 4.99%；KAT-Tiny 分别为 75.96% ± 1.98% 和 73.39% ± 18.74%。这些速度现在也已查看，不能再作为新的最终 holdout。
+- [`tests/cwru/`](../tests/cwru/) 覆盖原始 MAT 读取、类标签顺序、时间窗口不跨集合、归一化、STFT 和 test 指标。
+- [`pyproject.toml`](../pyproject.toml) 与 `uv.lock` 已声明并锁定运行验证过的 `timm`、`PyYAML` 依赖；新缓存链路不依赖 `h5py`。
+- **尚未完成：** B0–B2 已完成固定 train/validation 时间块上的基线实验，但都来自同一组原始记录，不能证明独立记录泛化；当前 test 不参与这些实验。未用正式 ICEEMDAN 参数处理全量数据，B4 尚未运行，KAT 尚未做多随机种子复跑，因此完整比较仍未完成。
+
+## 1. 当前项目范围与数据流
+
+当前 CWRU 训练实验使用 [`data/cwru/dataset.py`](../data/cwru/dataset.py) 读取预处理缓存。训练实现暂位于 [`experiments/cwru/train.py`](../experiments/cwru/train.py)，根目录 [`train.py`](../train.py) 仅保留兼容入口。任务选择 `12DriveEndFault` 和 `NormalBaseline`、1797 RPM、0.007/0.014/0.021 英寸故障尺寸，以及正常、滚动体、内圈和外圈故障，共 10 类。
+
+旧 MATLAB 链路（仅作历史记录）会先全局归一化再运行 ICEEMDAN，并将复数 STFT 写入 `.mat`；旧训练端读取 IMF 实/虚部作为图像通道。当前可从原始文件运行的新链路为：
+
+```text
+CWRU .mat (DE_time)
+  -> 每类取前 119,808 个采样点
+  -> 在原始时间轴按 70/15/15 划分并隔离边界，再切 4,096 点窗口
+  -> raw-STFT：log 幅值 STFT，1 x 256 x 128
+     或 ICEEMDAN-STFT：固定 IMF 数，按 IMF 输出 log 幅值通道
+  -> 只用训练特征拟合逐通道均值/标准差，保存 train/validation/test 缓存
+  -> KAT-Tiny 输入 256 x 128，10 类
+```
+
+代码依据：旧链路见 [`ICEEMDAN/main.m`](../ICEEMDAN/main.m)、[`ICEEMDAN/DataLoad.m`](../ICEEMDAN/DataLoad.m)、[`ICEEMDAN/DataSave.m`](../ICEEMDAN/DataSave.m)；新链路见 [`data/cwru/`](../data/cwru/)、[`experiments/cwru/train.py`](../experiments/cwru/train.py) 和 [`models/kavisiontransformer.py`](../models/kavisiontransformer.py)。
+
+### 当前 KAT 模型规格
+
+新启动脚本 [`scripts/cwru/train_kat_raw_stft.sh`](../scripts/cwru/train_kat_raw_stft.sh) 调用 `kat_tiny_swish_patch16_256x128`：输入 1×256×128，patch 大小 16，embedding 维度 192，4 层、4 头；Transformer 的 MLP 使用仓库中的 `KAN` 和 `KAT_Group` 有理激活，输出 10 类。模型定义见 [`models/kavisiontransformer.py`](../models/kavisiontransformer.py)。仅当前使用的架构保留在 `models/`，旧模型已归档。
+
+旧 [`archive/legacy/scripts/train_kat_tiny_1x32.sh`](../archive/legacy/scripts/train_kat_tiny_1x32.sh) 配置为 30 通道、batch size 4 和 50 epochs，但依赖旧 IMF 实/虚部布局。新 [`scripts/cwru/train_kat_raw_stft.sh`](../scripts/cwru/train_kat_raw_stft.sh) 使用 1 通道 raw-STFT、batch size 32、AdamW、学习率 1e-3 和 50 epochs，从头训练。
+
+旧 Small/Base 脚本的通道数和 IMF 配置不一致，现已移入 [`archive/legacy/scripts/`](../archive/legacy/scripts/)；不要用于当前缓存管线。
+
+### 代码组织
+
+- CWRU 专用数据读取、预处理、ICEEMDAN 和测试评估集中在 [`data/cwru/`](../data/cwru/)；CWRU 训练实验位于 [`experiments/cwru/`](../experiments/cwru/)。
+- 当前模型定义集中在 [`models/`](../models/)，CWRU 下载和训练启动脚本集中在 [`scripts/cwru/`](../scripts/cwru/)。
+- 根目录的 `train.py`、`preprocess_cwru.py` 和 `evaluate_cwru.py` 仅为兼容入口；确认未被当前管线使用的旧实现移至 [`archive/legacy/`](../archive/legacy/) 而非删除。此轮保持训练实现原样，通用训练引擎拆分留待后续。
+- 下载其他 CWRU 转速/测点可运行 `uv run --frozen python scripts/cwru/download_raw.py --experiments 12DriveEndFault --rpms 1797 1772 --data-dir Datasets`；支持 12 kHz DE、12 kHz FE、48 kHz DE 以及 1797/1772/1750/1730 RPM。该脚本会下载所选实验与转速的故障数据以及对应 NormalBaseline 记录。
+
+## 2. 现状与优先风险
+
+| 优先级 | 代码现状 | 影响与处理建议 |
+|---|---|---|
+| P0 | 旧 `STFTDataset` 已归档；当前 CWRU 缓存先在原始时间轴拆分，再切窗。 | 当前每类仍只有一个采集文件，时间块留出只能评估同记录泛化；外部测试仍需独立采集记录/工况。 |
+| P0 | 训练入口只读取 train/validation；[`data/cwru/evaluate.py`](../data/cwru/evaluate.py) 单独读取 test split。 | 当前 test checkpoint 已评估一次，不再用于调参。后续要反复比较模型，应增加新的独立采集 holdout。 |
+| P0 | 新 raw-STFT 和 ICEEMDAN-STFT 特征归一化只从训练特征拟合并保存在缓存中。 | 旧 MATLAB 全数据归一化流程仍有泄漏风险，不应复用；任何新预处理/基线必须继续遵守训练统计量只由 train 拟合的约束。 |
+| P0 | 新 ICEEMDAN 缓存固定 IMF 通道数，不足时补零，并在元数据记录各 split 的 IMF 数；低预算流程已通过真实数据 smoke test。 | MATLAB `emd.m` 数值一致性未验证，正式参数的耗时也未测；结果应标注 Python ICEEMDAN 实现，不能声称逐值复现 MATLAB。 |
+| P0 | 新 raw-STFT KAT 配置为单通道；ICEEMDAN-STFT 通道数由 `n_imfs` 决定，训练输入尺寸必须与缓存相符。 | 已归档的 Tiny/Small/Base 脚本有输入通道不匹配，不适用于新缓存管线；逐通道统计由训练特征生成。 |
+| P1 | ICEEMDAN 默认 200 次噪声实现和最多 500 次筛分迭代，正式全量运行尚未进行。 | 低预算烟测只证明代码链路可运行，不用于替代正式参数或作性能结论；先跑 raw-STFT 基线，再决定是否付出完整分解成本。 |
+| P1 | 训练验证目前报告 loss、top-1、top-5；没有宏平均 F1、平衡准确率或混淆矩阵汇总。 | 类别不平衡时 top-1 不够；top-5 对 10 类问题区分力较弱。增加每类 precision/recall/F1、macro-F1、balanced accuracy 和混淆矩阵。 |
+| P1 | `timm`、`PyYAML` 已加入 [`pyproject.toml`](../pyproject.toml) 并锁入 `uv.lock`；新缓存路径不需要 `h5py`。 | 本地 KAT rational 模块仍随仓库代码使用；依赖同步后需在全新环境继续验证可复现安装。 |
+
+## 3. 推荐实验协议
+
+1. **冻结任务定义。** 第一阶段只做当前 CWRU 10 类设置：DE 传感器、1797 RPM、同一故障尺寸范围。该设置不能据此宣称跨转速、跨负载或跨数据集泛化。
+2. **先拆分再切窗。** 优先按独立采集文件/运行记录分组；当前每类只有一条长记录，因此采用记录内连续时间块拆分，并在边界设置 4,096 点隔离区。缓存中的 `split_manifest.json` 记录每条源文件、信号长度、train/validation/test 半开区间和每个窗口起点；全部模型复用同一份清单。该方式隔离了重叠窗口，但不是独立采集记录级泛化验证。
+3. **归一化无泄漏。** 标准化参数只从训练分区估计；验证和测试只应用训练参数。若预处理本身为逐记录归一化，须明确这属于输入变换并记录是否会使用整个待测记录。
+4. **固定评估集。** 验证集做模型选择，测试集不参与调参。报告至少 3 个随机种子的均值和标准差；尽量用分组/分层分割维持各类覆盖。
+5. **统一训练预算。** 固定输入、采样范围、分割、停止准则和调参预算；对比模型按验证集选择超参数，而不是让不同模型共享未经验证的同一组超参数。保存配置、依赖、数据清单、随机种子、最佳 checkpoint 和训练日志。
+6. **报告指标。** Accuracy、balanced accuracy、macro-F1、每类 precision/recall/F1、混淆矩阵；同时报告参数量、推理延迟、训练时长和显存峰值。最终测试指标只报告一次冻结模型的结果。
+
+## 4. 基线与消融矩阵
+
+下表是建议的实验计划，不是已有结果。各路线必须使用同一数据划分；使用特征图的模型统一输入尺寸及训练数据归一化。
+
+| ID | 方案 | 回答的问题 | 状态/结果 |
+|---|---|---|---|
+| B0 | 11 个时域统计量 + 训练集 StandardScaler + 固定 RBF-SVM（C=1，gamma=scale） | 小样本传统特征基线是否已足以完成任务？ | 验证集 accuracy 98.0%，macro-F1 97.98%；1 次确定性运行，不读取 test |
+| B1 | 原始振动片段 + 轻量 1D CNN | 不做时频变换/ICEEMDAN 时，端到端时序模型表现如何？ | 3 个初始化种子，验证集 accuracy / balanced accuracy / macro-F1 均为 100% ± 0%；不读取 test |
+| B2 | raw-STFT + ResNet-18 | 常见 2D CNN 是否比当前复杂 KAT 更稳、更省资源？ | 3 个种子，验证集 accuracy / balanced accuracy / macro-F1 均为 100% ± 0%；不读取 test |
+| B3 | 相同 STFT 输入 + KAT-Tiny（256×128） | 当前 KAT 在固定时间块划分下的表现如何？ | 单次运行：test 60/60 正确，Top-1 / balanced accuracy / macro-F1 均 100%；每类仅 6 个窗口，不代表独立采集泛化 |
+| B4 | 同一 Transformer 主干，将 KAN/KAT 模块替换为标准 MLP/GELU | 性能来自 Transformer 结构还是 KAN/KAT 激活？ | 三个种子：B3/B4 validation accuracy、balanced accuracy、macro-F1 均 100% ± 0%；B4 参数 1,856,074；与 B3 几乎无差别，不支持单凭这组小验证集声称 KAT activation 有增益 |
+| A1 | 同一分类器分别输入原始 STFT、CEEMDAN-STFT、ICEEMDAN-STFT（仅在可用实现时） | 分解预处理本身是否有稳定收益？ | 按用户决定暂缓；尚无可报告的正式对照结果 |
+| A2 | 对 B3 改变 IMF 数、实虚部/幅值表示及统一的通道规则 | IMF 个数和表示方式是否是效果瓶颈？ | 依赖 A1 的正式分解缓存，按用户决定暂缓 |
+
+结果记录模板：
+
+| ID | Split/seed | Accuracy | Balanced Acc. | Macro-F1 | 每类结果/混淆矩阵 | 参数量 | 推理延迟 | 备注 |
+|---|---|---:|---:|---:|---|---:|---:|---|
+| B0 | 固定时间块 / 确定性 | 98.0% | 98.0% | 97.98% | 50 个验证窗中错 1 个：Ball_021 预测为 OuterRace6_014 | —（219 个支持向量） | 未做正式基准 | 11 个统计量；test 未读取 |
+| B1 | 固定时间块 / seeds 42, 43, 44 | 100% ± 0% | 100% ± 0% | 100% ± 0% | 三个种子的 50 窗验证混淆矩阵均为对角矩阵 | 23,130 | 未测 | 1D CNN；每次按验证 accuracy 选 epoch（7、11、11）；test 未读取 |
+| B2 | 固定时间块 / seeds 42, 43, 44 | 100% ± 0% | 100% ± 0% | 100% ± 0% | 三个种子的 50 窗验证混淆矩阵均为对角矩阵 | 11,175,370 | 未测 | ResNet-18；最佳 epoch 均为 4；比 KAT-Tiny 参数多；test 未读取 |
+| B3 | 固定时间块 / seed 42 | 100% | 100% | 100% | 60 个样本全对；每类 6 个 | 1.86M | 未测 | 单次 test 评估；不作跨记录泛化结论 |
+| B4 | 固定时间块 / seeds 42, 43, 44 | 100% ± 0% | 100% ± 0% | 100% ± 0% | 每个 seed 的 50 窗验证集均全对 | 1,856,074 | 0.285 ms/sample（RTX 3050，batch 32） | GELU MLP；显存峰值 56.50 MiB；test 未读取 |
+| A1–A2 | 暂缓 | — | — | — | — | — | — | ICEEMDAN 正式预处理及 IMF/表示消融尚未完成 |
+
+### 4.1 跨转速泛化：1797 → 1772 RPM
+
+在 1797 RPM 训练数据上冻结模型后，用 CWRU 12 kHz DE 的 1772 RPM 全记录做一次外部工况评估。评估覆盖 Normal、Ball、InnerRace 和 OuterRace6 在 0.007/0.014/0.021 英寸下的 10 类；每类按 4,096 点窗口、2,048 点步长生成 57 个窗口，总计 570 个窗口。窗口特征使用与训练相同的 raw-STFT 参数，并直接套用 1797 RPM 训练集拟合的均值和标准差；没有在 1772 RPM 上重新拟合归一化或选择 checkpoint。
+
+| 冻结模型 | Accuracy / Balanced accuracy | Macro-F1 | 主要错误模式 |
+|---|---:|---:|---|
+| KAT-Tiny，epoch 3 checkpoint | 83.68% | 84.11% | Ball 各故障尺寸之间混淆明显，尤其 0.007/0.014 与 0.021 英寸 |
+| ResNet-18 seed 42 | 66.49% | 63.62% | Ball_007 和 InnerRace_014 全部误判为 Ball_014 |
+| ResNet-18 seed 43 | 70.00% | 64.00% | Ball_007、InnerRace_014、Ball_021 全部误判为 Ball_014 |
+| ResNet-18 seed 44 | 63.68% | 60.39% | InnerRace_014 全部误判为 Ball_014，另有多类混淆 |
+| ResNet-18 seeds 42/43/44 均值 ± 样本标准差 | 66.73% ± 3.16% | 62.67% ± 1.98% | 初始化变化下表现不稳定 |
+
+结果表明，同转速时间块验证集上的满分没有转化为同等的跨转速表现。该结果仅覆盖 1772 RPM 的每类一条采集记录；57 个窗口有 50% 重叠，不能当成 57 次独立采集。此次评估结果已经查看，不应再用 1772 RPM 反复调参或选择模型；下一次模型迭代应另找未使用的转速/负载/采集记录，或使用严格按记录分组的验证方案。当前仅对 KAT 和 B2 的冻结 checkpoint 做了外部评估，B0/B1 没有保存可复用 checkpoint，未纳入本次对比。
+
+报告保存在 `output/cwru_generalization_1772/`，运行入口为 [`experiments/cwru/evaluate_rpm_generalization.py`](../experiments/cwru/evaluate_rpm_generalization.py)。脚本只使用 1797 RPM 训练缓存中的归一化统计和类别定义，并拒绝将训练缓存里已有的 RPM 当作 holdout。
+
+### 4.2 后续泛化改进路线
+
+1797→1772 评估同时改变了转速和原始采集文件，因此只能说明“跨转速/跨记录联合分布”有落差，不能单独断定原因是转速。多工况模型在本轮 1750/1730 留出集上分数较高，但 RPM 与训练设置都不同于此前的 1797→1772 试验，不能把差异单独归因于增加训练转速；需要在相同数据协议下做受控消融。1750/1730 结果已经查看，不能继续充当未触碰的最终 holdout。
+
+1. **已完成：补充多转速记录。** 1797/1772 用作开发 RPM，1750/1730 用作一次性留出 RPM。因为结果已查看，未来的最终结论需要另一批未查看的记录或新数据集。
+2. **已完成：多 RPM 预处理与训练缓存。** [`data/cwru/preprocess.py`](../data/cwru/preprocess.py) 支持 `--rpms`，按各记录先拆分再切窗；1797 和 1772 分别各有 380/50/60 个 train/validation/test 窗口。两种 RPM 的 train 窗合并拟合归一化；缓存输出到 `Datasets/ProcessedCWRU_py/development/raw-stft-rpm-1797-1772/`，训练只读 train/validation，不使用缓存 test。
+3. **谨慎解读留出结果。** 每个留出转速每类一条原始记录；每条记录生成 57 个有 50% 重叠的窗口。因此每个转速 570 个窗口不是 570 次独立采集，也不能估计记录间方差。1750 RPM 的 `Normal.mat` 含有 `X098_DE_time` 与 `X099_DE_time`；前者与 1772 RPM 正常信号完全相同，数据加载器现在按 RPM 选 `X099_DE_time`，避免把重复的 1772 记录误当 1750 正常样本。
+4. **下一轮再做增强。** 在 1797/1772 开发协议上逐项测试幅值缩放、加性噪声、时间平移，以及保持物理意义的转速/频率扰动；每次只改一类因素。可进一步评估按转轴角度重采样（order tracking），但需有可信转速信息。不要直接对频谱图做任意几何变换，也不要用已经查看过的 1750/1730 分数选择增强参数。
+5. **ResNet RPM 组成与 B3/B4 结构对照已完成，结论仍有限。** KAT 与 ResNet 多 RPM 留出评估各使用三个初始化种子；ResNet 在 1750/1730 RPM 均值更高，但样本很少且 seed 波动明显，不能据此声称普遍优于 KAT。ResNet 的单/双 RPM 训练组成比较见 4.4，KAT-Tiny 与 GELU-MLP 比较见 4.5；两者都受固定时间块验证集小且饱和的限制，不能支撑方法优越性结论。若应用不要求故障尺寸识别，可另行定义更粗的类别任务，但不可与当前 10 类结果混为一谈。
+
+**当前工作范围：** 按用户决定暂缓新的泛化评估和完整 ICEEMDAN 消融。B4 结构控制与 split manifest 已完成；1750/1730 和已查看的 test 结果均不得用于模型选择。
+
+### 4.3 多工况训练后留出 RPM 评估：1797+1772 → 1750/1730
+
+在 1797+1772 的多工况缓存上，KAT-Tiny 和 ResNet-18 各训练 seeds 42/43/44，固定 50 epochs；六个模型在混合的 1797/1772 时间块 validation（100 窗）上都达到 100% accuracy。随后冻结六个 checkpoint，在 1750 和 1730 RPM 各评估一次；每个转速每类 57 窗，总计 570 窗，应用多工况 train split 拟合的统一归一化统计。所有模型的每类支持数相同，因此 accuracy 与 balanced accuracy 相同。
+
+| 留出 RPM | 模型 | Accuracy / Balanced accuracy | Macro-F1 |
+|---|---|---:|---:|
+| 1750 | KAT-Tiny，seeds 42/43/44 | 75.96% ± 1.98% | 71.18% ± 4.92% |
+| 1750 | ResNet-18，seeds 42/43/44 | 96.20% ± 4.50% | 95.49% ± 5.66% |
+| 1730 | KAT-Tiny，seeds 42/43/44 | 73.39% ± 18.74% | 69.86% ± 21.87% |
+| 1730 | ResNet-18，seeds 42/43/44 | 94.09% ± 4.99% | 92.60% ± 6.56% |
+
+均值 ± 样本标准差只表示三种子模型在同一组记录上的变化，不是独立记录置信区间。KAT 在 1730 RPM 的种子差异很大；ResNet 平均较高，但仍有单类严重漏检且不同种子错误不同。该结果只能形成“训练中加入 RPM 多样性可能有帮助”的假设；后续受控验证见 4.4。每类只有一条留出记录，不足以证明对新轴承或实际现场的泛化。
+
+报告保存在 `output/cwru_multirpm_generalization/`；六个开发集 checkpoint 和验证报告位于 `output/cwru_multirpm/`。留出评估入口为 [`experiments/cwru/evaluate_rpm_generalization.py`](../experiments/cwru/evaluate_rpm_generalization.py)。
+
+### 4.4 RPM 训练数据组成消融：ResNet-18
+
+为控制“增加 RPM 覆盖”与“训练样本数增加”的混淆，从 1797/1772 raw-STFT 开发缓存构造四种训练条件；所有条件共用相同的 100 个验证窗口（每个 RPM 50 个），每种条件只用自己的训练窗口拟合归一化。验证集也按 RPM 单独报告；checkpoint 按两 RPM 合并验证集的 Top-1 选择。训练未读取任何 test split。
+
+| 条件 | 训练窗口 | 每 RPM/类别窗口 | epochs | 更新步数/seed |
+|---|---:|---:|---:|---:|
+| 仅 1797 | 380 | 38（仅 1797） | 50 | 600 |
+| 仅 1772 | 380 | 38（仅 1772） | 50 | 600 |
+| 均衡混合 | 380 | 19（两个 RPM 各 19） | 50 | 600 |
+| 全量混合 | 760 | 38（每个 RPM） | 25 | 600 |
+
+ResNet-18 使用相同的 AdamW、学习率、batch size 32、cosine scheduler、无增强设置和 seeds 42/43/44；均衡混合每个 RPM/类别用 seed 42 固定抽取 19 个训练窗。全量混合用 25 epochs，以匹配其它条件的 600 次 optimizer updates；warmup 分别为 2 epochs（全量混合）和 5 epochs（其它条件），所以 warmup 更新数略有不同。
+
+| 训练条件 | 1797 Accuracy / Macro-F1 | 1772 Accuracy / Macro-F1 |
+|---|---:|---:|
+| 仅 1797 | 100.00% ± 0.00% / 100.00% ± 0.00% | 98.67% ± 2.31% / 98.61% ± 2.41% |
+| 仅 1772 | 98.67% ± 2.31% / 98.61% ± 2.41% | 100.00% ± 0.00% / 100.00% ± 0.00% |
+| 均衡混合 | 100.00% ± 0.00% / 100.00% ± 0.00% | 100.00% ± 0.00% / 100.00% ± 0.00% |
+| 全量混合 | 100.00% ± 0.00% / 100.00% ± 0.00% | 100.00% ± 0.00% / 100.00% ± 0.00% |
+
+表中是三个初始化种子的均值 ± 样本标准差。两种混合条件在这组验证块上均满分；单 RPM 模型各有一个 seed 在另一 RPM 验证集上错 2/50 窗口。这给出“混合 RPM 可能有小幅帮助”的初步迹象，但每个 RPM 验证集只有 50 个高度重叠窗口（每类 5 个），而 checkpoint 也用同一组合验证集挑选，指标存在选择偏差和天花板效应。不能据此断言混合训练提升了真实跨轴承泛化，也不能在这四种条件中据此选择最终模型。
+
+训练条件缓存位于 `Datasets/ProcessedCWRU_py/ablation/`；逐种子、逐 RPM 报告及汇总位于 `output/cwru_rpm_ablation/reports/`。这只是开发集消融，1750/1730 留出结果没有参与训练或 checkpoint 选择。
+
+### 4.5 B3 KAT-Tiny 与 B4 GELU-MLP 控制
+
+B4 保持 KAT-Tiny 的 Transformer 主干（patch size 16、embed dim 192、depth 4、4 heads）不变，只将每个 block 的 KAT rational 激活 MLP 替换为标准 GELU MLP。两种模型使用相同 raw-STFT 1797 RPM train/validation cache、50 epochs、batch size 32、AdamW、相同学习率/weight decay、无数据增强和 seeds 42/43/44；只评估 validation，不读 test。KAT 的 seed 42 checkpoint 复用此前相同配置训练产物，seed 43/44 与 MLP 三种子用同一启动配置训练。
+
+| 模型 | Accuracy / Balanced accuracy | Macro-F1 | 参数量 | RTX 3050 推理延迟（batch 32） | 峰值显存 |
+|---|---:|---:|---:|---:|---:|
+| B3 KAT-Tiny，3 seeds | 100.00% ± 0.00% | 100.00% ± 0.00% | 1,856,378 | 9.35 ms | 56.50 MiB |
+| B4 Transformer-GELU-MLP，3 seeds | 100.00% ± 0.00% | 100.00% ± 0.00% | 1,856,074 | 9.11 ms | 56.50 MiB |
+
+推理延迟为固定 batch、20 个 warmup batch 后计时 100 次的单次测量；0.24 ms/batch 的差异很小，不应解读为稳定性能优势。两个模型在仅 50 个验证窗（每类 5 个）上都满分，无法证明 KAT activation 有收益；参数量也仅差 304 个。验证 checkpoint 由同一验证集选出，结果存在选择偏差，结论仅限当前固定时间块。
+
+逐种子结果保存在 `output/cwru_b4_comparison/reports/summary.json`；B4 启动脚本为 [`scripts/cwru/train_b4_mlp_raw_stft.sh`](../scripts/cwru/train_b4_mlp_raw_stft.sh)，模型定义位于 [`models/kavisiontransformer.py`](../models/kavisiontransformer.py)。
+
+---
+
+**B0 运行方式：** `uv run --frozen python -m experiments.cwru.baseline_b0 --data-root Datasets/CWRU --output output/cwru_baselines/b0_validation.json`。脚本从原始 MAT 信号按同一时间块协议重建 train/validation 窗口，只在训练特征拟合 `StandardScaler`，并输出验证集混淆矩阵；不会使用 test。该单次固定划分结果只说明当前记录时间块上的可分性，不说明跨记录泛化。
+
+**B1 运行方式：** `uv run --frozen python -m experiments.cwru.baseline_b1 --data-root Datasets/CWRU --seeds 42 43 44 --output output/cwru_baselines/b1_validation.json`。原始振动以 train 窗口拟合的全局均值/标准差归一化，固定训练 50 epoch，并按验证 accuracy 选 checkpoint；汇总指标只来自 validation。
+
+**B2 运行方式：** 用 [`scripts/cwru/train_b2_resnet18.sh`](../scripts/cwru/train_b2_resnet18.sh) 分别训练 seeds 42、43、44，再用 [`experiments/cwru/evaluate_validation.py`](../experiments/cwru/evaluate_validation.py) 评估各自 `model_best.pth.tar`，并通过 `--output <run-dir>/validation_evaluation.json` 保存报告。此评估脚本只加载 validation cache，提供 macro-F1、balanced accuracy 和混淆矩阵；不要将训练日志中 timm 的 `Test:` 字样误认为使用了保留 test split。
+
+**结果解释：** B0–B2 在固定的同记录时间块验证集上都接近或达到 100%，但每类仅有 5 个验证窗口；B1/B2 的三个 seed 只改变模型初始化，不是三个独立数据划分，而且每次都按同一 validation 选最佳 epoch，分数会有模型选择偏差。这个结果说明当前验证块容易区分，不能支撑跨记录泛化或方法优越性结论。B2 ResNet-18 参数量约为 KAT-Tiny 的 6 倍，也不能称为更省参数。当前 test 已使用过一次，仅保留原 B3 记录，不用于后续选择/调参。B4 已完成；A1/A2 仍待特征消融，独立采集 holdout 按用户要求暂缓。
+
+## 5. ICEEMDAN：替代路线与建议
+
+旧算法实现和 MATLAB 预处理入口仍保留在 [`ICEEMDAN/`](../ICEEMDAN/)；新 Python 实现位于 [`data/cwru/iceemdan.py`](../data/cwru/iceemdan.py) 和 [`data/cwru/preprocess.py`](../data/cwru/preprocess.py)。当前训练端读取预处理生成的 `.npz` 缓存，不依赖 MATLAB；因此可先开展 raw-STFT 与传统模型/CNN/ResNet/KAT 对比，再决定是否值得跑正式 ICEEMDAN。
+
+### 5.1 固定滤波器组-STFT 初步对照
+
+增加了不依赖新包的四通道 Butterworth 滤波器组：0–750、750–1500、1500–3000、3000–5900 Hz；每个分区使用四阶零相位滤波，随后沿用相同的 log-STFT 参数。通道数量和频带含义固定，不存在 IMF 数量随机变化后的截断/补零问题。滤波器组只作用于各自的 train/validation/test 时间块，归一化只在 train 特征上拟合。入口为 `uv run --frozen python -m data.cwru.preprocess --method filterbank-stft --rpms 1797`。
+
+在 1797 RPM 的同一 train/validation 时间块上用 ResNet-18 对比 raw-STFT 1 通道与 filterbank-STFT 4 通道，各 3 个种子、相同训练预算。两者的 validation Accuracy、balanced accuracy、macro-F1 都是 100.00% ± 0.00%；因此当前只有“滤波器组可正常生成固定通道输入”的工程结论，没有证据说明它比 raw-STFT 更有效。验证集只有 50 个重叠窗口（每类 5 个），出现满分天花板，不能用它判断特征优劣。保留 raw-STFT 作为简单默认方案；该轮未使用 test 标签进行训练或评估。
+
+特征缓存位于 `Datasets/ProcessedCWRU_py/filterbank-stft/`；逐种子结果和 raw 对照在 [`output/cwru_filterbank_resnet18/reports/raw_vs_filterbank.json`](../output/cwru_filterbank_resnet18/reports/raw_vs_filterbank.json)。下一步如要验证“自适应、固定模态数”路线，可独立试固定 K 的 VMD；它不是 ICEEMDAN 等价算法，需在相同 train/validation 预算下单独比较。由于当前验证集饱和，VMD 结果也只能作为流程烟测，不能据此选择真实泛化模型。
+
+| 路线 | 与当前方法关系 | 优点 | 代价/风险 | 建议 |
+|---|---|---|---|---|
+| 直接对原始信号做 STFT，或直接训练 1D CNN | 移除分解步骤，不是 ICEEMDAN 等价实现 | 最简单、无 MATLAB、回答分解是否必要 | 可能失去 IMF 分量带来的自适应时频分离 | raw-STFT 与 1D CNN 基线已完成；raw-STFT 保留为当前基线 |
+| 固定 Butterworth 滤波器组后做 STFT | 固定频带特征，不是自适应分解 | 固定通道语义、计算轻、无需新增依赖 | 频带边界人为设定；本数据的验证分数已饱和，无法判断收益 | 已完成四通道实现与三种子对照；指标与 raw-STFT 相同，不宣称改进 |
+| Python 小波分析/去噪后做 STFT | 替换分解/去噪策略 | 生态成熟、容易固定尺度与重现 | 小波基、分解层数、阈值均会影响结果，不能称作 ICEEMDAN | 如后续需要再与当前固定滤波器组、VMD 区分开做消融 |
+| Python CEEMDAN 实现 | 与 ICEEMDAN 同属集合 EMD 家族，但算法不等价 | 可绕开 MATLAB，复用成熟 EMD 实现可能更省移植工作 | 实现、默认停止准则、噪声注入和 IMF 结果可能不同；需检查运行时间和许可证 | 只有分解确有稳定收益时再试；结果标注 CEEMDAN，不能冒称复现 ICEEMDAN |
+| 仓库 ICEEMDAN/EMD 的 Python 实现 | 目标是绕开 MATLAB 并尽量延续原流程 | 可从原始 MAT 文件生成 ICEEMDAN-STFT | 与 MATLAB `emd.m` 的数值一致性未验证，正式参数耗时未测；200 realizations × 长信号可能很慢 | Python 实现和低预算烟测已完成；只有 raw-STFT 基线证明分解有必要时，再跑正式预算并比较 |
+| VMD 等非 EMD 分解 | 换用另一类自适应分解 | 可显式固定模态数，天然匹配固定通道接口 | 模态数、惩罚参数等新超参数；结果不能与 ICEEMDAN 直接等同 | 可作为下一条探索路线；只有在更有区分力的验证协议上评估才可据此选择 |
+
+**当前状态与后续决策：** B4 及其三种子对照已完成。Python ICEEMDAN 代码与低预算 smoke test 已完成，但正式特征缓存/分类器消融未完成：优化后默认 200 realizations、500 iterations 在一个 13,875 点 validation 块耗时 62.9 秒；81,817 点训练块运行超过 17 分钟后按用户选择暂停，未产出完整缓存。完整 CWRU 预处理预计需要数小时，当前没有可据此报告的 ICEEMDAN 模型效果。A1/A2 随正式 ICEEMDAN 消融一并暂缓；新的跨记录/跨数据集泛化评估也按用户要求暂缓。当前机器无 MATLAB，因此未来若继续仍须标注为仓库 Python 实现，不能声称逐值复现 MATLAB。
+
+替代算法比较时必须固定以下事项：每条输入信号长度、预归一化方式、模态/通道数规则、STFT 参数、数据划分和分类器训练预算；记录分解耗时、输出 IMF 数、重构残差、各通道频谱，以及每个类别/记录的失败数。不要按标签挑选 IMF；能量、相关性等筛选规则只能在训练数据中拟合，或作为单独消融明确报告。
+
+## 6. 落地步骤与完成标准
+
+- [x] 检查原始文件与字段：当前选中的 10 个原始 DE 信号可读取，且没有预生成 ICEEMDAN/STFT 文件。
+- [x] 增加原始域时间拆分、窗口和训练窗口归一化统计基础实现，并通过 4 个聚焦单元测试。
+- [x] 将新拆分和训练集特征统计接入实际训练入口；新增 256×128 KAT 配置和 raw-STFT 启动脚本。
+- [x] 为单 RPM 与 1797/1772 开发缓存保存逐记录时间块 split manifest；核验清单窗口起点与缓存一致。记录内时间块仍不等价于独立采集记录。
+- [x] 实现 Python 原始 STFT 与 ICEEMDAN 预处理，缓存 IMF 数量和训练拟合统计；真实数据低预算路径已烟测。
+- [x] 生成 raw-STFT 持久缓存；实测默认 ICEEMDAN 单验证块 62.9 秒、单训练块超过 17 分钟；完整预处理按用户决定暂缓且未生成缓存。
+- [x] 实现 B0 时域统计量 + RBF-SVM；固定 train/validation split 输出宏平均指标、逐类结果和混淆矩阵，不读取 test。
+- [x] 实现 B1 轻量 1D CNN 和 B2 ResNet-18；固定数据切分、三个模型初始化种子，验证流程输出宏平均指标、逐类结果和混淆矩阵，不读取 test。
+- [x] 新增 CWRU test 专用评估入口；对冻结 KAT checkpoint 评估一次并输出 Top-1、balanced accuracy、macro-F1、逐类指标和混淆矩阵。
+- [x] 新增跨 RPM 冻结模型评估入口；记录 1797→1772 的 KAT 与 ResNet 指标，未使用 1797 test split。
+- [x] 下载 1750/1730 RPM；修正 1750 Normal 多 DE_time 变量选择；实现 1797/1772 多 RPM 缓存并训练、验证 KAT/ResNet 多种子模型。
+- [x] 对冻结的多 RPM 模型在 1750/1730 各评估一次；未使用开发缓存中的时间块 test split。
+- [x] 对 ResNet-18 完成 1797-only、1772-only、样本数匹配的双 RPM、全量双 RPM 四组消融；三个种子，统一 600 optimizer updates，共用验证块并分别报告 RPM 指标。
+- [x] 完成四通道固定 Butterworth 滤波器组-STFT 实现，并与 raw-STFT 在相同 1797 RPM 切分下用 ResNet-18 三种子比较；两者均满分，未发现可测收益。
+- [x] 完整单元测试 32 项通过。
+- [ ] 获取未查看的采集记录/转速作为新的最终 holdout；对后续增强与模型调整只用 1797/1772 开发数据验证。
+- [x] 在 1797+1772 多 RPM 开发协议下用三个随机种子复跑 KAT-Tiny，并与三个种子的 ResNet-18 一起评估 1750/1730。
+- [x] 完成 B3 KAT-Tiny 与 B4 标准 GELU-MLP 三种子验证对照；test 未用于模型训练/评估。
+- [ ] （按用户决定暂缓）完成 raw-STFT/ICEEMDAN-STFT 及 IMF 通道数消融；训练/选择只用 1797 RPM train/validation。
+- [ ] 可选：实现固定 K 的 VMD 特征缓存并与 raw-STFT/滤波器组比较；当前验证天花板限制结论，不能用已查看的留出分数调参。
+- [ ] 新的跨记录/跨数据集最终 holdout（按用户要求暂缓）。
+- [ ] 不再用当前 1797 test、1772、1750 或 1730 留出结果调参或选择模型。
+
+### 相关文件
+
+- 训练入口：[`experiments/cwru/train.py`](../experiments/cwru/train.py)（兼容入口：[`train.py`](../train.py)）
+- CWRU test split 评估：[`data/cwru/evaluate.py`](../data/cwru/evaluate.py)（兼容入口：[`evaluate_cwru.py`](../evaluate_cwru.py)）
+- CWRU 数据、切片和预处理：[`data/cwru/`](../data/cwru/)
+- B0/B1/B2 基线实现：[`experiments/cwru/`](../experiments/cwru/)
+- KAT Vision Transformer：[`models/kavisiontransformer.py`](../models/kavisiontransformer.py)
+- MATLAB 预处理：[`ICEEMDAN/main.m`](../ICEEMDAN/main.m)、[`ICEEMDAN/DataLoad.m`](../ICEEMDAN/DataLoad.m)、[`ICEEMDAN/DataSave.m`](../ICEEMDAN/DataSave.m)
+- 当前启动配置：[`scripts/cwru/train_kat_raw_stft.sh`](../scripts/cwru/train_kat_raw_stft.sh)
+- Python 依赖声明：[`pyproject.toml`](../pyproject.toml)

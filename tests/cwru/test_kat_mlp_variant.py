@@ -4,7 +4,7 @@ import torch
 from timm.models import create_model
 
 from models import kavisiontransformer
-from models.kavisiontransformer import StandardGELUMlp
+from models.kavisiontransformer import KATSharedModeFusion, StandardGELUMlp
 
 
 class KATMLPVariantTests(unittest.TestCase):
@@ -26,6 +26,26 @@ class KATMLPVariantTests(unittest.TestCase):
             logits = model(torch.zeros(1, 1, 256, 128))
 
         self.assertEqual(tuple(logits.shape), (1, 10))
+
+    def test_shared_mode_fusion_encodes_channels_separately_then_concatenates(self):
+        if not torch.cuda.is_available():
+            self.skipTest("KAT rational activation requires CUDA.")
+        model = create_model(
+            "kat_tiny_swish_patch16_256x128_shared_fusion",
+            pretrained=False,
+            in_chans=2,
+            num_classes=10,
+        ).cuda().eval()
+
+        self.assertIsInstance(model, KATSharedModeFusion)
+        self.assertEqual(model.encoder.patch_embed.proj.in_channels, 1)
+        self.assertEqual(model.fusion_head.in_features, 384)
+        with torch.inference_mode():
+            logits = model(torch.zeros(1, 2, 256, 128, device="cuda"))
+
+        self.assertEqual(tuple(logits.shape), (1, 10))
+        with self.assertRaisesRegex(ValueError, "mode channels"):
+            model(torch.zeros(1, 1, 256, 128, device="cuda"))
 
 
 if __name__ == "__main__":

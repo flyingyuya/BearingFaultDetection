@@ -7,8 +7,13 @@ from data.cwru.pipeline import CWRURecord
 from data.cwru.preprocess import (
     build_split_manifest,
     fit_feature_normalization,
+    fmd_cwt_features,
+    fmd_cwt_config,
+    fmd_stft_features,
     fixed_filterbank_components,
     log_magnitude_stft,
+    raw_cwt_features,
+    _sort_modes_by_spectral_centroid,
 )
 
 
@@ -55,6 +60,89 @@ class PreprocessCWRUTests(unittest.TestCase):
             fixed_filterbank_components(
                 np.zeros(4096), bands_hz=((0.0, 500.0), (600.0, 5900.0))
             )
+
+    def test_fmd_mode_ordering_uses_spectral_centroid(self):
+        sample_rate = 12_000
+        time = np.arange(1024) / sample_rate
+        low = np.sin(2 * np.pi * 300 * time)
+        high = np.sin(2 * np.pi * 3_000 * time)
+
+        ordered = _sort_modes_by_spectral_centroid(
+            np.stack((high, low)), sample_rate
+        )
+
+        np.testing.assert_allclose(ordered, np.stack((low, high)), atol=1e-10)
+
+    def test_fmd_cwt_has_fixed_finite_feature_shape(self):
+        sample_rate = 12_000
+        time = np.arange(1024) / sample_rate
+        signals = np.stack(
+            (
+                np.sin(2 * np.pi * 500 * time) + 0.2 * np.sin(2 * np.pi * 2_500 * time),
+                np.sin(2 * np.pi * 800 * time) + 0.1 * np.sin(2 * np.pi * 1_700 * time),
+            )
+        )
+
+        features = fmd_cwt_features(signals, sample_rate=sample_rate, batch_size=2)
+
+        self.assertEqual(features.shape, (2, 2, 256, 128))
+        self.assertTrue(np.isfinite(features).all())
+
+    def test_fmd_cwt_mode_count_controls_feature_channels(self):
+        sample_rate = 12_000
+        time = np.arange(1024) / sample_rate
+        signals = np.stack(
+            (
+                np.sin(2 * np.pi * 500 * time) + 0.2 * np.sin(2 * np.pi * 2_500 * time),
+                np.sin(2 * np.pi * 800 * time) + 0.1 * np.sin(2 * np.pi * 1_700 * time),
+            )
+        )
+
+        features = fmd_cwt_features(
+            signals, sample_rate=sample_rate, batch_size=2, mode_num=3
+        )
+
+        self.assertEqual(features.shape, (2, 3, 256, 128))
+        self.assertTrue(np.isfinite(features).all())
+        self.assertEqual(fmd_cwt_config(3)["mode_num"], 3)
+        with self.assertRaisesRegex(ValueError, "mode count"):
+            fmd_cwt_config(0)
+        with self.assertRaisesRegex(ValueError, "cut_num"):
+            fmd_cwt_config(8)
+        with self.assertRaisesRegex(ValueError, "cut_num"):
+            fmd_cwt_features(
+                signals, sample_rate=sample_rate, batch_size=2, mode_num=8
+            )
+
+    def test_raw_cwt_has_one_fixed_finite_feature_channel(self):
+        sample_rate = 12_000
+        time = np.arange(1024) / sample_rate
+        signals = np.stack(
+            (
+                np.sin(2 * np.pi * 500 * time),
+                np.sin(2 * np.pi * 2_500 * time),
+            )
+        )
+
+        features = raw_cwt_features(signals, sample_rate=sample_rate, batch_size=2)
+
+        self.assertEqual(features.shape, (2, 1, 256, 128))
+        self.assertTrue(np.isfinite(features).all())
+
+    def test_fmd_stft_has_two_fixed_finite_feature_channels(self):
+        sample_rate = 12_000
+        time = np.arange(1024) / sample_rate
+        signals = np.stack(
+            (
+                np.sin(2 * np.pi * 500 * time) + 0.2 * np.sin(2 * np.pi * 2_500 * time),
+                np.sin(2 * np.pi * 800 * time) + 0.1 * np.sin(2 * np.pi * 1_700 * time),
+            )
+        )
+
+        features = fmd_stft_features(signals, sample_rate=sample_rate)
+
+        self.assertEqual(features.shape, (2, 2, 256, 128))
+        self.assertTrue(np.isfinite(features).all())
 
     def test_split_manifest_records_guarded_ranges_and_window_starts(self):
         record = CWRURecord(

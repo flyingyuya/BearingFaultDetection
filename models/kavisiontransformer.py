@@ -777,6 +777,67 @@ class KATVisionTransformer(nn.Module):
         return x
 
 
+class KATSharedModeFusion(nn.Module):
+    """Apply one shared KAT encoder per mode, then classify concatenated embeddings."""
+
+    def __init__(
+        self,
+        encoder: KATVisionTransformer,
+        in_chans: int,
+        num_classes: int,
+    ) -> None:
+        super().__init__()
+        if in_chans <= 0 or num_classes <= 0:
+            raise ValueError("Input channels and class count must be positive.")
+        self.encoder = encoder
+        self.in_chans = in_chans
+        self.num_classes = num_classes
+        self.mode_feature_dim = encoder.num_features
+        self.num_features = self.mode_feature_dim * in_chans
+        self.head_hidden_size = self.num_features
+        self.fusion_head = nn.Linear(self.num_features, num_classes)
+        trunc_normal_(self.fusion_head.weight, std=0.02)
+        nn.init.zeros_(self.fusion_head.bias)
+        self.default_cfg = encoder.default_cfg
+        self.pretrained_cfg = encoder.pretrained_cfg
+        self.feature_info = encoder.feature_info
+
+    def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim != 4 or x.shape[1] != self.in_chans:
+            raise ValueError(
+                f"Expected input with {self.in_chans} mode channels, got {tuple(x.shape)}."
+            )
+        mode_features = []
+        for mode_index in range(self.in_chans):
+            tokens = self.encoder.forward_features(x[:, mode_index : mode_index + 1])
+            mode_features.append(
+                self.encoder.forward_head(tokens, pre_logits=True)
+            )
+        return torch.cat(mode_features, dim=-1)
+
+    def forward_head(self, features: torch.Tensor) -> torch.Tensor:
+        return self.fusion_head(features)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.forward_head(self.forward_features(x))
+
+    def get_classifier(self) -> nn.Module:
+        return self.fusion_head
+
+    def reset_classifier(self, num_classes: int, global_pool: Optional[str] = None) -> None:
+        del global_pool
+        if num_classes <= 0:
+            raise ValueError("Class count must be positive.")
+        self.num_classes = num_classes
+        self.fusion_head = nn.Linear(self.num_features, num_classes)
+
+    def set_grad_checkpointing(self, enable: bool = True) -> None:
+        self.encoder.set_grad_checkpointing(enable)
+
+    def no_weight_decay(self) -> Set[str]:
+        return {f"encoder.{name}" for name in self.encoder.no_weight_decay()}
+
+
 def init_weights_vit_timm(module: nn.Module, name: str = '') -> None:
     """ ViT weight initialization, original timm impl (for reproducibility) """
     if isinstance(module, nn.Linear):
@@ -1248,6 +1309,12 @@ default_cfgs = {
             num_classes=10,
             crop_pct=1.0
         ),
+    'kat_tiny_swish_patch16_256x128_shared_fusion': _cfg(
+            url='',
+            input_size=(3, 256, 128),
+            num_classes=10,
+            crop_pct=1.0
+        ),
 }
 
 
@@ -1419,6 +1486,41 @@ def kat_tiny_swish_patch16_256x128(pretrained: bool = False, **kwargs) -> KATVis
         pretrained=pretrained,
         **dict(model_args, **kwargs),
     )
+
+
+@register_model
+def kat_tiny_swish_patch16_256x128_shared_fusion(
+    pretrained: bool = False, **kwargs
+) -> KATSharedModeFusion:
+    """KAT-Tiny with a shared per-mode encoder and learned feature fusion."""
+    in_chans = kwargs.pop("in_chans", 3)
+    num_classes = kwargs.pop("num_classes", 1000)
+    if type(in_chans) is not int or in_chans <= 0:
+        raise ValueError("Input mode channel count must be a positive integer.")
+    if type(num_classes) is not int or num_classes <= 0:
+        raise ValueError("Class count must be a positive integer.")
+    model_args = dict(
+        patch_size=16,
+        img_size=(256, 128),
+        embed_dim=192,
+        depth=4,
+        num_heads=4,
+        act_layer=KAT_Group,
+        mlp_layer=KAN,
+        act_init="swish",
+        weight_init="kan_mimetic",
+        in_chans=1,
+        num_classes=0,
+    )
+    model_args.update(kwargs)
+    model_args["in_chans"] = 1
+    model_args["num_classes"] = 0
+    encoder = _create_kat_transformer(
+        "kat_tiny_swish_patch16_256x128",
+        pretrained=pretrained,
+        **model_args,
+    )
+    return KATSharedModeFusion(encoder, in_chans, num_classes)
 
 
 @register_model
